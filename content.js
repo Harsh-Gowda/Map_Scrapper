@@ -297,7 +297,7 @@ function injectFloatingButtons() {
             return;
         }
 
-        const seenNames = new Set();
+        const seenKeys = new Set(); // tracks normalized name + place id for dedup
         let retries = 0;
         let lastHeight = 0;
 
@@ -315,13 +315,15 @@ function injectFloatingButtons() {
                 const link = listings[i];
                 let expectedName = link.getAttribute('aria-label') || '';
                 
-                if (!expectedName || seenNames.has(expectedName)) {
+                // Normalize key: lowercase + trimmed to avoid near-duplicate misses
+                const normalizedKey = expectedName.trim().toLowerCase();
+                if (!expectedName || seenKeys.has(normalizedKey)) {
                     continue; // Already processed
                 }
                 
                 foundNew = true;
                 processedInThisBatch++;
-                seenNames.add(expectedName);
+                seenKeys.add(normalizedKey);
                 
                 statusText.innerText = 'Extracting data...';
 
@@ -332,20 +334,35 @@ function injectFloatingButtons() {
                 // Click to open side panel
                 link.click();
                 
-                // Wait dynamically for correct panel
+                // Wait dynamically for correct panel to fully load
+                // We check that the heading changed to match this business AND
+                // that the panel's content (address) is also loaded, so we don't
+                // accidentally read data from the previously-open business.
                 let retryCount = 0;
                 let actualName = expectedName;
-                while (retryCount < 8 && isScraping) {
+                let panelReady = false;
+                while (retryCount < 12 && isScraping) {
                     await delay(500);
                     const nameEl = document.querySelector('h1.DUwDvf');
-                    if (nameEl && document.querySelector('button[data-item-id="address"]')) {
-                        const detailName = nameEl.innerText;
-                        if (detailName.includes(expectedName) || expectedName.includes(detailName)) {
+                    const addressLoaded = document.querySelector('button[data-item-id="address"]');
+                    if (nameEl && addressLoaded) {
+                        const detailName = nameEl.innerText.trim();
+                        // Accept if either name contains the other (handles truncated aria-labels)
+                        if (
+                            detailName.toLowerCase().includes(expectedName.trim().toLowerCase().slice(0, 15)) ||
+                            expectedName.trim().toLowerCase().includes(detailName.toLowerCase().slice(0, 15))
+                        ) {
                             actualName = detailName;
+                            panelReady = true;
                             break;
                         }
                     }
                     retryCount++;
+                }
+                // If panel never matched, skip this business to avoid data bleed
+                if (!panelReady) {
+                    seenKeys.delete(normalizedKey); // allow retry on next loop
+                    continue;
                 }
 
                 if (!isScraping) break;
@@ -367,10 +384,13 @@ function injectFloatingButtons() {
                 const phoneEl = document.querySelector('button[data-item-id^="phone:"]');
                 const phone = phoneEl ? phoneEl.innerText : '';
                 
+                // Wait a tiny bit extra so the website link (lazy-loaded) has time to appear
+                await delay(300);
                 const websiteEl = document.querySelector('a[data-item-id="authority"]');
                 const website = websiteEl ? websiteEl.getAttribute('href') : '';
-                
-                const mapsUrl = window.location.href; // The URL changes when clicked
+
+                // Capture Maps URL after panel is confirmed loaded
+                const mapsUrl = window.location.href;
                 
                 let email = '';
                 if (website && chrome.runtime) {
@@ -392,6 +412,16 @@ function injectFloatingButtons() {
                     }
                 }
                 
+                // Secondary dedup guard: use place ID from Maps URL to catch
+                // businesses with identical names but different locations
+                const placeIdMatch = mapsUrl.match(/place\/([^/]+)\//);
+                const placeId = placeIdMatch ? placeIdMatch[1] : '';
+                const urlKey = placeId || mapsUrl;
+                if (seenKeys.has(urlKey)) {
+                    continue; // Exact same place already captured
+                }
+                if (urlKey) seenKeys.add(urlKey);
+
                 const leadObj = {
                     "Business Name": actualName,
                     "Rating": rating,
